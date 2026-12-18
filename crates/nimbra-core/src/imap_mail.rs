@@ -60,6 +60,9 @@ const MORE: usize = 100;
 /// How many of the inbox's newest messages are indexed in the background after its first
 /// page (`MORE` a look), so a scroll down finds them here.
 const WINDOW: usize = 300;
+/// How many older messages of a folder a change looks through, past what is indexed, for
+/// a conversation it doesn't find (`reach_back`), before it takes it for gone.
+const REACH_BACK: usize = 3000;
 /// A connection unused this long is asked a NOOP before it is used: a router or a sleep
 /// can drop one without a word, and a read on it would wait `tls::IO_TIMEOUT` to find out.
 const PROBE_AFTER: Duration = Duration::from_secs(60);
@@ -4221,8 +4224,12 @@ impl Client {
     /// Threads of `items` with no copy indexed may be older than the index reaches: a
     /// folder is indexed from its newest messages back (`WINDOW` of the inbox, more as a
     /// list is paged), while the app keeps older rows of its own. Each folder the change
-    /// takes them out of is indexed further back, `MORE` at a time, until they are found or
-    /// it is indexed whole. Only then is a thread gone.
+    /// takes them out of is indexed further back, `MORE` at a time, until they are found,
+    /// it is indexed whole, or `REACH_BACK` more were looked at: a thread already gone
+    /// (archived on another device, a stale row) must not have a whole large folder
+    /// indexed, holding the connection, only to be answered gone. A server that refuses a
+    /// fetch on the way stops the reach in that folder; the threads not found are then
+    /// gone, as before, and the others go ahead.
     fn reach_back(
         &self,
         connection: &mut Connection,
@@ -4230,23 +4237,41 @@ impl Client {
         items: &[Relabel],
         copies: &mut HashMap<String, Vec<(Folder, u32, Entry)>>,
     ) -> Result<()> {
-        // The folders each thread not found is taken out of.
-        let mut wanted: Vec<(Folder, Vec<&str>)> = Vec::new();
-        for item in items.iter().filter(|i| !copies.contains_key(&i.thread)) {
+        // Found: a copy of the thread, or for a message row of that message.
+        let found = |copies: &HashMap<String, Vec<(Folder, u32, Entry)>>, item: &Relabel| {
+            copies
+                .get(&item.thread)
+                .is_some_and(|c| !of_message(c, item.message.as_deref()).is_empty())
+        };
+        // The folders each item not found is taken out of.
+        let mut wanted: Vec<(Folder, Vec<&Relabel>)> = Vec::new();
+        for item in items
+            .iter()
+            .filter(|i| is_thread_id(&i.thread) && !found(&*copies, i))
+        {
             for folder in item.remove.iter().filter_map(|l| labelled(folders, l)) {
                 match wanted.iter_mut().find(|(f, _)| f.name == folder.name) {
-                    Some((_, threads)) => threads.push(&item.thread),
-                    None => wanted.push((folder.clone(), vec![&item.thread])),
+                    Some((_, wanting)) => wanting.push(item),
+                    None => wanted.push((folder.clone(), vec![item])),
                 }
             }
         }
-        for (folder, threads) in wanted {
-            while threads.iter().any(|t| !copies.contains_key(*t))
-                && self.extend_folder(connection, &folder)?
-            {
-                let left = threads.iter().copied().filter(|t| !copies.contains_key(*t));
-                let found = self.copies_of(folders, left.collect::<Vec<_>>());
-                copies.extend(found);
+        for (folder, wanting) in wanted {
+            let mut looked = 0;
+            while looked < REACH_BACK && wanting.iter().any(|i| !found(&*copies, i)) {
+                match self.extend_folder(connection, &folder) {
+                    Ok(true) => looked += MORE,
+                    Ok(false) => break,
+                    Err(error) if broken(&error) => return Err(error),
+                    Err(_) => break,
+                }
+                let left: Vec<&str> = wanting
+                    .iter()
+                    .filter(|i| !found(&*copies, i))
+                    .map(|i| i.thread.as_str())
+                    .collect();
+                // Every copy of each, indexed anywhere: replaces what was known of it.
+                copies.extend(self.copies_of(folders, left));
             }
         }
         Ok(())
