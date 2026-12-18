@@ -4150,7 +4150,8 @@ impl Client {
         let mut planned: Vec<Result<()>> = Vec::new();
         let sent = self.with(false, |connection| {
             let folders = self.folders(connection)?;
-            let copies = self.copies_of(&folders, items.iter().map(|i| i.thread.as_str()));
+            let mut copies = self.copies_of(&folders, items.iter().map(|i| i.thread.as_str()));
+            self.reach_back(connection, &folders, items, &mut copies)?;
             let mut held = Held::default();
             for item in items {
                 // A message row's copies alone (several of a thread may be in one batch).
@@ -4215,6 +4216,40 @@ impl Client {
             }
         }
         results
+    }
+
+    /// Threads of `items` with no copy indexed may be older than the index reaches: a
+    /// folder is indexed from its newest messages back (`WINDOW` of the inbox, more as a
+    /// list is paged), while the app keeps older rows of its own. Each folder the change
+    /// takes them out of is indexed further back, `MORE` at a time, until they are found or
+    /// it is indexed whole. Only then is a thread gone.
+    fn reach_back(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+        items: &[Relabel],
+        copies: &mut HashMap<String, Vec<(Folder, u32, Entry)>>,
+    ) -> Result<()> {
+        // The folders each thread not found is taken out of.
+        let mut wanted: Vec<(Folder, Vec<&str>)> = Vec::new();
+        for item in items.iter().filter(|i| !copies.contains_key(&i.thread)) {
+            for folder in item.remove.iter().filter_map(|l| labelled(folders, l)) {
+                match wanted.iter_mut().find(|(f, _)| f.name == folder.name) {
+                    Some((_, threads)) => threads.push(&item.thread),
+                    None => wanted.push((folder.clone(), vec![&item.thread])),
+                }
+            }
+        }
+        for (folder, threads) in wanted {
+            while threads.iter().any(|t| !copies.contains_key(*t))
+                && self.extend_folder(connection, &folder)?
+            {
+                let left = threads.iter().copied().filter(|t| !copies.contains_key(*t));
+                let found = self.copies_of(folders, left.collect::<Vec<_>>());
+                copies.extend(found);
+            }
+        }
+        Ok(())
     }
 
     /// What `change` does to thread `id`, as a relabel; `copies` are its copies (used, and
@@ -14295,6 +14330,68 @@ mod live {
         c.sync_watched(true).unwrap();
         c.sync_watched(true).unwrap();
         assert_eq!(count(&c), WINDOW);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_an_inbox_thread_older_than_the_index_is_still_archived() {
+        let user = format!("o{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.profile().unwrap();
+        // A day apart, oldest first, as an inbox gathers them.
+        let first = chrono::DateTime::parse_from_rfc2822("Mon, 1 Jan 2024 10:00:00 +0000").unwrap();
+        for n in 0..450 {
+            let at = first + chrono::Duration::days(n);
+            let raw = mail(&format!("<o{n}@x>"), &format!("O{n}"), "", ".")
+                .replace("Mon, 23 Nov 2026 10:00:00 +0000", &at.to_rfc2822());
+            c.with(false, |x| {
+                x.session
+                    .append("INBOX", raw.as_bytes())
+                    .flag(::imap::types::Flag::Seen)
+                    .internal_date(at)
+                    .finish()?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        // The app knows the oldest thread from before (its own store, or a list paged to
+        // the end on another device): this index has only the inbox's newest `WINDOW`.
+        let id = {
+            let other = client(&user);
+            let mut next: Option<String> = None;
+            let mut oldest = None;
+            loop {
+                let (rows, more) = other
+                    .threads_page(View::Inbox, None, 100, next.as_deref())
+                    .unwrap();
+                oldest = rows
+                    .into_iter()
+                    .find(|r| r.subject == "O0")
+                    .map(|r| r.id)
+                    .or(oldest);
+                next = more;
+                if next.is_none() {
+                    break;
+                }
+            }
+            oldest.expect("the oldest thread listed")
+        };
+        c.threads_page(View::Inbox, None, 30, None).unwrap();
+        for _ in 0..3 {
+            c.sync_watched(true).unwrap();
+        }
+        let known = |c: &Client| {
+            let state = c.state.lock().unwrap();
+            state.folders["INBOX"]
+                .messages
+                .values()
+                .any(|e| e.thread == id)
+        };
+        assert!(!known(&c), "the oldest thread is past the index");
+
+        // Done goes to the server, rather than being answered as gone.
+        c.change(&id, Change::Archive).unwrap();
+        assert_eq!(held(&c, &["INBOX", "Archive"]), vec![449, 1]);
     }
 
     #[test]

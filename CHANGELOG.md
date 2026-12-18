@@ -6,6 +6,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 - Linux: a process could crash with SIGSEGV as it exited while a `MailStore` writer was committing. OpenSSL's cleanup at exit freed the locks SQLCipher's encryption takes; OpenSSL is now initialized without it (`OPENSSL_INIT_NO_ATEXIT`) before the first database opens.
+- IMAP: Done (and any change that takes a conversation out of a folder) on a conversation older than the folder's index reaches (the inbox's newest 300 messages, more as a list is paged) went nowhere: it was answered as gone, so the app counted it done and the conversation came back with the next look. The folder is now indexed further back until the conversation is found, or the whole folder is and it is really gone.
 
 ## [0.1.94] - 2026-12-18
 
