@@ -113,8 +113,29 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
 }
 
 impl<'de> Deserialize<'de> for Shared<str> {
+    /// Read from the text as it is stored, copied once into the shared value: going through
+    /// a `String` first would copy a long HTML twice.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Shared::from)
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = Shared<str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(text.into())
+            }
+            fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
+                Ok(text.into())
+            }
+            // As a `String` takes it, for formats that keep text as bytes.
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                std::str::from_utf8(bytes)
+                    .map(Into::into)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(bytes), &self))
+            }
+        }
+        deserializer.deserialize_str(Text)
     }
 }
 
@@ -1743,6 +1764,48 @@ mod tests {
         assert!(stored["body"].is_array(), "stored as the list itself");
         let back: Row = serde_json::from_value(stored).unwrap();
         assert_eq!(back.body[0].text, "Body");
+    }
+
+    #[test]
+    fn html_kept_as_text_loads_both_ways() {
+        // As a version before the HTML was shared kept it: text with escapes (read through
+        // serde_json's own buffer), text without (read in place), none, and missing.
+        let stored = r#"{"html": "<p class=\"x\">Caf\u00e9\n</p>", "earlier": [
+            {"sender": "Ben", "snippet": "", "blocks": [], "html": "<b>plain</b>"},
+            {"sender": "Ana", "snippet": "", "blocks": [], "html": null},
+            {"sender": "Cy", "snippet": "", "blocks": []}]}"#;
+        for row in [
+            serde_json::from_str::<Row>(stored).unwrap(),
+            serde_json::from_slice::<Row>(stored.as_bytes()).unwrap(),
+        ] {
+            assert_eq!(row.html.as_deref(), Some("<p class=\"x\">Café\n</p>"));
+            assert_eq!(row.earlier[0].html.as_deref(), Some("<b>plain</b>"));
+            assert_eq!(row.earlier[1].html, None);
+            assert_eq!(row.earlier[2].html, None);
+        }
+        assert!(serde_json::from_str::<Row>(r#"{"html": 5}"#).is_err());
+
+        // What this version keeps, read as a version before it read it.
+        #[derive(Deserialize)]
+        struct Before {
+            html: Option<String>,
+            earlier: Vec<BeforeEarlier>,
+        }
+        #[derive(Deserialize)]
+        struct BeforeEarlier {
+            html: Option<String>,
+        }
+        let mut row = thread("a", "hello");
+        row.html = Some("<p>\"latest\"</p>".into());
+        let older = Earlier {
+            html: Some("<p>older</p>".into()),
+            ..Default::default()
+        };
+        row.earlier = vec![older, Earlier::default()].into();
+        let before: Before = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(before.html.as_deref(), Some("<p>\"latest\"</p>"));
+        assert_eq!(before.earlier[0].html.as_deref(), Some("<p>older</p>"));
+        assert_eq!(before.earlier[1].html, None);
     }
 
     #[test]
