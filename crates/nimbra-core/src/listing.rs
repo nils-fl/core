@@ -35,23 +35,24 @@ pub const MOST_CHANGES: usize = 40;
 /// A thread's messages, shared between the copies of its row (the list, the cache of each
 /// mailbox, what is being saved) instead of copied for each. Changed in place only where no
 /// other copy has it; stored as the value itself.
+/// Also for text (`Shared<str>`, a row's HTML), read as a `&str`.
 #[derive(Default, Debug, PartialEq)]
-pub struct Shared<T>(Arc<T>);
+pub struct Shared<T: ?Sized>(Arc<T>);
 
-impl<T> Shared<T> {
+impl<T: ?Sized> Shared<T> {
     /// Where the value is, to tell copies that share it apart from ones that do not.
     pub fn as_ptr(&self) -> *const T {
         Arc::as_ptr(&self.0)
     }
 }
 
-impl<T> Clone for Shared<T> {
+impl<T: ?Sized> Clone for Shared<T> {
     fn clone(&self) -> Self {
         Shared(self.0.clone())
     }
 }
 
-impl<T> Deref for Shared<T> {
+impl<T: ?Sized> Deref for Shared<T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.0
@@ -70,6 +71,24 @@ impl<T> From<T> for Shared<T> {
     }
 }
 
+impl From<String> for Shared<str> {
+    fn from(value: String) -> Self {
+        Shared(Arc::from(value))
+    }
+}
+
+impl From<&str> for Shared<str> {
+    fn from(value: &str) -> Self {
+        Shared(Arc::from(value))
+    }
+}
+
+impl PartialEq<str> for Shared<str> {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
 impl<'a, T> IntoIterator for &'a Shared<T>
 where
     &'a T: IntoIterator,
@@ -81,7 +100,7 @@ where
     }
 }
 
-impl<T: Serialize> Serialize for Shared<T> {
+impl<T: Serialize + ?Sized> Serialize for Shared<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
     }
@@ -90,6 +109,12 @@ impl<T: Serialize> Serialize for Shared<T> {
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         T::deserialize(deserializer).map(Shared::from)
+    }
+}
+
+impl<'de> Deserialize<'de> for Shared<str> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Shared::from)
     }
 }
 
@@ -188,9 +213,9 @@ pub struct Earlier {
     pub expanded: bool,
     #[serde(default)]
     pub header: Header,
-    /// Its original HTML, if it has one, for the original view.
+    /// Its original HTML, if it has one, for the original view. Shared, as `Row::html` is.
     #[serde(default)]
-    pub html: Option<String>,
+    pub html: Option<Shared<str>>,
 }
 
 impl Earlier {
@@ -201,7 +226,7 @@ impl Earlier {
             sender: message.sender,
             snippet: message.snippet,
             blocks: message.blocks,
-            html: message.html,
+            html: message.html.map(Shared::from),
             expanded: message.unread,
         }
     }
@@ -257,8 +282,9 @@ pub struct Row {
     pub reply: Option<(String, mail::ReplyTo)>,
     /// The other recipients of the latest message, for reply-all.
     pub reply_all: Vec<String>,
-    /// The latest message's original HTML.
-    pub html: Option<String>,
+    /// The latest message's original HTML, shared by the row's copies (the list, each
+    /// mailbox's cache, what is being saved) instead of copied for each.
+    pub html: Option<Shared<str>>,
     /// When the latest message arrived.
     pub timestamp_ms: i64,
     /// Headers of the latest message (sender, recipients, date, attachments).
@@ -1683,6 +1709,30 @@ mod tests {
         assert!(std::ptr::eq(row.body.as_ptr(), copy.body.as_ptr()));
         row.body[0].text = "Changed".into();
         assert_eq!(copy.body[0].text, "Body");
+    }
+
+    #[test]
+    fn a_rows_html_is_shared_by_its_copies_and_kept_as_text() {
+        let mut row = thread("a", "hello");
+        row.html = Some("<p>A long newsletter</p>".into());
+        row.loaded = true;
+        let copy = row.clone();
+        let (a, b) = (row.html.as_ref().unwrap(), copy.html.as_ref().unwrap());
+        assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()), "one copy of the HTML");
+        let kept = kept([&row]);
+        assert!(std::ptr::eq(
+            kept[0].html.as_ref().unwrap().as_ptr(),
+            a.as_ptr()
+        ));
+        // Through the latest message and back (`messages`, `arrange`): still the same.
+        let mut moved = row.clone();
+        moved.rearrange();
+        assert_eq!(moved.html.as_deref(), Some("<p>A long newsletter</p>"));
+        // Stored as the text itself, as before, and read back.
+        let stored = serde_json::to_value(&row).unwrap();
+        assert_eq!(stored["html"], "<p>A long newsletter</p>");
+        let back: Row = serde_json::from_value(stored).unwrap();
+        assert_eq!(back.html.as_deref(), row.html.as_deref());
     }
 
     #[test]

@@ -6,6 +6,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Breaking
 - `Settings` has a new public field, `compose_in_window`, so code that builds one with a struct literal must add it (or use `..Default::default()`). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `listing::Row::html` and `listing::Earlier::html` are `Option<Shared<str>>` instead of `Option<String>`: a message's HTML is shared by the copies of its row (the list, each mailbox's cache, what is being saved, a merge with a fresh listing) instead of copied whole for each, as its body and earlier messages already were. Read it as before with `html.as_deref()` (an `Option<&str>`); set it from a `String` or `&str` with `.into()`. `Shared` now takes unsized values (`Shared<str>`). It is stored as the text itself, as before, so kept rows load unchanged. The Swift API is unchanged.
 
 ### Added
 - `Settings::compose_in_window`: whether new messages, replies and forwards open in a window of their own (desktop app). Off by default, and the engine does nothing with it. Settings backups keep it; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own, and older versions ignore it. Thanks, [kwinchester531](https://github.com/kwinchester531).
