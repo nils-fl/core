@@ -1356,6 +1356,51 @@ fn nothing_older_than_the_window_is_kept_and_scrolling_past_it_still_works() {
 }
 
 #[test]
+fn the_window_moves_once_a_day_not_with_every_check() {
+    let now = now_ms();
+    let cutoff = Window::OneYear.cutoff_ms(now).unwrap();
+    assert_eq!(cutoff % DAY, 0, "the start of a day");
+    assert!(cutoff <= now - 365 * DAY && cutoff > now - 366 * DAY);
+    let start = cutoff + 365 * DAY;
+    assert_eq!(Window::OneYear.cutoff_ms(start + DAY - 1), Some(cutoff));
+    assert_eq!(Window::OneYear.cutoff_ms(start + DAY), Some(cutoff + DAY));
+}
+
+#[test]
+fn a_sync_keeps_where_the_page_past_the_window_starts() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..6 {
+        // Two inside the year, four older.
+        fake.add(Fake::thread(
+            &format!("m{n}"),
+            &["INBOX"],
+            now - (n * 200) * DAY,
+        ));
+    }
+    let first = page(&*fake, &db, View::Inbox, None, None, 3).unwrap();
+    page(&*fake, &db, View::Inbox, None, first.cursor.as_deref(), 3).unwrap();
+    let edges = || {
+        db.read(|c| {
+            Ok(c.query_row(
+                "SELECT group_concat(name || ':' || IFNULL(edge_ms, '-') || ':'
+                 || IFNULL(next_page, '-') || ':' || at_window, ';') FROM mailboxes",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    db.prune().unwrap();
+    let before = edges();
+    sync(&*fake, &db, &[]).unwrap();
+    db.prune().unwrap();
+    assert_eq!(edges(), before, "nothing moved: each mailbox's edge stays");
+    remove_db(&db);
+}
+
+#[test]
 fn a_shorter_window_prunes_rows_messages_and_search_but_never_drafts() {
     let db = MailStore::temp();
     db.set_window(Window::Everything).unwrap();

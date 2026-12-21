@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- The window of mail kept (`Window::cutoff_ms`) now starts at the beginning of a day (UTC), so it moves once a day instead of with the clock. Before, every sync's prune found every kept mailbox's edge older than the moving cutoff, moved it on by the seconds since the last sync, and forgot where the server's page past the window starts (`next_page`): each sync rewrote those rows, and scrolling past the kept mail always listed the server from its first page again.
+- A sync that found nothing new no longer writes the feed's point again where it already is.
+
 ## [0.1.108] - 2026-12-21
 
 ### Fixed
