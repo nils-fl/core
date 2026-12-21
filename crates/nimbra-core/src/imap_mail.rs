@@ -653,9 +653,12 @@ struct State {
     gmail_inbox_generation: u64,
     /// The feed's position.
     seq: u64,
-    /// Changes when a folder is indexed for the first time, forgotten, or its messages or
-    /// UIDNEXT change: what the index must keep (`Client::save_due`) though the feed may
-    /// not move (a first look at a folder notes no arrivals).
+    /// Changes when a folder is indexed for the first time, forgotten, or its UIDVALIDITY,
+    /// UIDNEXT, completeness or number of messages change, and when the index is forgotten
+    /// or taken up (`Client::forget_rows`, `Client::keep_rows_in`): what the index must keep
+    /// (`Client::save_due`) though the feed may not move (a first look at a folder notes no
+    /// arrivals). Never goes back, so a place noted for an index before never matches one
+    /// after.
     #[serde(skip)]
     reshaped: u64,
     /// Changes: position, thread, and whether it was an unread message arriving (`Arrival`).
@@ -4279,15 +4282,18 @@ impl Client {
     /// Saves the index, unless the store is not open yet. The index is only held while it is
     /// turned into JSON: pages and checks go on while it is encrypted and written.
     fn save(&self) {
-        let Some(store) = self.store.lock().unwrap().clone() else {
-            return;
-        };
         let known = self.watch.known();
-        let (json, taken, at) = {
+        let (store, json, taken, at) = {
             let mut state = self.state.lock().unwrap();
+            // Read with the index, so the place noted is the one this store is given
+            // (`keep_rows_in` sets the store and moves the place together).
+            let Some(store) = self.store.lock().unwrap().clone() else {
+                return;
+            };
             state.known = known;
             // Numbered while held, so of two saves the copy made later is the one kept.
-            (Json::of(&*state), store.snapshot(), state.place())
+            let taken = store.snapshot();
+            (store, Json::of(&*state), taken, state.place())
         };
         match json.and_then(|json| store.save_newest_json(INDEX, json, taken)) {
             Ok(()) => *self.saved.lock().unwrap() = Some((at, Instant::now())),
@@ -6509,14 +6515,20 @@ impl Provider for Client {
     }
 
     fn forget_rows(&self) {
-        *self.state.lock().unwrap() = State::default();
-        *self.saved.lock().unwrap() = None;
+        {
+            let mut state = self.state.lock().unwrap();
+            // Moved on from the forgotten index's, so the emptied one is saved at the next
+            // check, even after a save of the old one that finishes later.
+            let reshaped = state.reshaped + 1;
+            *state = State {
+                reshaped,
+                ..State::default()
+            };
+        }
         self.raw.lock().unwrap().clear();
     }
 
     fn keep_rows_in(&self, store: &Arc<Store>) {
-        // Another store, or the index taken up from it: saved to it at the next check.
-        *self.saved.lock().unwrap() = None;
         if let Some(mut saved) = store.load::<State>(INDEX) {
             // Gmail's servers, indexed before messages said their labels (X-GM-LABELS):
             // indexed afresh, so rows have their labels without every label's folder.
@@ -6533,10 +6545,17 @@ impl Provider for Client {
             }
             let mut state = self.state.lock().unwrap();
             if state.folders.is_empty() {
+                let reshaped = state.reshaped;
                 *state = State::taken_up(saved);
+                state.reshaped = reshaped;
             }
         }
+        // Another store, or the index taken up from it: saved to it at the next check. The
+        // place moves with the store, under the index's lock as `save` reads them, so a save
+        // to the store before never counts for this one.
+        let mut state = self.state.lock().unwrap();
         *self.store.lock().unwrap() = Some(store.clone());
+        state.reshaped += 1;
     }
 
     fn history(&self, start: &str) -> Result<Changes> {
@@ -14873,6 +14892,46 @@ mod tests {
         }
         c.save_due();
         assert!(saved(), "a while since the last save: saved again");
+    }
+
+    /// A save of the index from before it was forgotten or taken up again, done after,
+    /// notes a place the new index never has: the new one is saved at the next check.
+    #[test]
+    fn an_index_forgotten_or_taken_up_is_saved_at_the_next_check() {
+        let c = offline_client();
+        let store = Arc::new(Store::temp());
+        *c.store.lock().unwrap() = Some(store.clone());
+        let look = |name: &str| {
+            let folder = Folder::own(name, Role::Label);
+            let mut state = c.state.lock().unwrap();
+            assert!(state.keep_folder(&folder, Indexed::default(), false, 0, &[]));
+        };
+        look("Receipts");
+        c.save_due();
+        let before = c.saved.lock().unwrap().expect("saved").0;
+
+        // Forgotten, and the old index's save finishing late; the new index gets as far as
+        // the old one was (one folder, nothing in the feed).
+        c.forget_rows();
+        *c.saved.lock().unwrap() = Some((before, Instant::now()));
+        look("Travel");
+        store.remove(INDEX);
+        c.save_due();
+        let kept = store.load::<State>(INDEX).expect("the new index: saved");
+        assert!(kept.folders.contains_key("Travel"));
+        assert!(!kept.folders.contains_key("Receipts"));
+        let renewed = c.saved.lock().unwrap().expect("saved").0;
+
+        // Taken up from another store: written to it at the next check, though a save to
+        // the store before noted the place the index was at.
+        let other = Arc::new(Store::temp());
+        c.keep_rows_in(&other);
+        *c.saved.lock().unwrap() = Some((renewed, Instant::now()));
+        c.save_due();
+        assert!(
+            other.load::<State>(INDEX).is_some(),
+            "saved to the new store"
+        );
     }
 
     pub(super) fn entry(id: &str, thread: &str, at: i64, seen: bool) -> Entry {

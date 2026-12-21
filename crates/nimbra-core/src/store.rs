@@ -1068,6 +1068,30 @@ mod tests {
         std::fs::remove_dir_all(&store.dir).unwrap();
     }
 
+    /// A record written now is byte for byte what earlier versions wrote with its nonce
+    /// (format byte, nonce, then the JSON sealed with its tag after it), so they read it.
+    #[test]
+    fn a_record_written_now_is_laid_out_as_earlier_versions_wrote_it() {
+        let store = temp_store(7);
+        let value = serde_json::json!({ "subject": "Hello", "seen": [1, 2, 3] });
+        store.save("laid-out", &value).unwrap();
+        let file = std::fs::read(store.path("laid-out").unwrap()).unwrap();
+        let mut earlier = serde_json::to_vec(&value).unwrap();
+        store
+            .cipher
+            .seal_in_place_append_tag(
+                Nonce::try_assume_unique_for_key(&file[1..HEADER]).unwrap(),
+                Aad::from("laid-out".as_bytes()),
+                &mut earlier,
+            )
+            .unwrap();
+        let mut expected = vec![FORMAT];
+        expected.extend_from_slice(&file[1..HEADER]);
+        expected.extend_from_slice(&earlier);
+        assert_eq!(file, expected);
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
     /// Counts how often it is written out.
     #[derive(Clone)]
     struct Counted(u32, Arc<AtomicU64>);
