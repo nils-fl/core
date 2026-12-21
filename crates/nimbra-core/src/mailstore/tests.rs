@@ -1113,14 +1113,15 @@ fn the_fill_stops_at_its_window_and_goes_on_when_it_grows() {
     let db = MailStore::temp();
     let now = now_ms();
     let fake = Fake::new("me@example.com");
-    // One thread a week, two years back, half a day off the week's boundary: the window's
-    // edges (91, 182 and 365 days) fall on whole weeks, and a thread right on one would be
-    // kept or not by whether the store reads the clock in the same millisecond as the test.
+    // One thread a week, two years back, two and a half days past each week: the window
+    // starts at the beginning of the day (UTC) its 91, 182 or 365 days back fall on, so up
+    // to a day earlier, and a thread within a day of that would be kept or not by the
+    // time of day the test runs.
     for n in 0..104 {
         fake.add(Fake::thread(
             &format!("w{n}"),
             &["INBOX"],
-            now - n * 7 * DAY - DAY / 2,
+            now - n * 7 * DAY - 5 * DAY / 2,
         ));
     }
     db.set_window(Window::ThreeMonths).unwrap();
@@ -1138,7 +1139,7 @@ fn the_fill_stops_at_its_window_and_goes_on_when_it_grows() {
     db.set_window(Window::OneYear).unwrap();
     assert!(!backfill_progress(&db).unwrap().done);
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
-    assert_eq!(backfill_progress(&db).unwrap().threads, 53);
+    assert_eq!(backfill_progress(&db).unwrap().threads, 52);
     db.set_window(Window::Everything).unwrap();
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
     let everything = backfill_progress(&db).unwrap();
@@ -1368,6 +1369,11 @@ fn the_window_moves_once_a_day_not_with_every_check() {
 
 #[test]
 fn a_sync_keeps_where_the_page_past_the_window_starts() {
+    // The window moves at midnight (UTC): the two prunes are on the same day.
+    let left = DAY - now_ms().rem_euclid(DAY);
+    if left < 60_000 {
+        std::thread::sleep(Duration::from_millis(left as u64 + 1_000));
+    }
     let db = MailStore::temp();
     let now = now_ms();
     let fake = Fake::new("me@example.com");
